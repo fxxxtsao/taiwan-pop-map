@@ -77,6 +77,7 @@ body {
 .search-item .s-tag.t-elem { background: #285a8c; }
 .search-item .s-tag.t-kinder { background: #c98a00; }
 .search-item .s-tag.t-brand { background: var(--accent); }
+.search-item .s-tag.t-addr { background: #2563eb; }
 .search-item .s-name { flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .search-item .s-sub { color: var(--ink-soft); font-size: 11px; flex: 0 0 auto; }
 .search-empty { padding: 10px 12px; font-size: 12px; color: var(--ink-soft); }
@@ -115,7 +116,7 @@ body.sidebar-collapsed #sidebarToggle { left: 0; }
 /* ---- 控制面板 ---- */
 #controls {
   top: 60px; left: 20px; width: 260px;
-  max-height: calc(100vh - 80px);
+  max-height: calc(100vh - 132px); /* 底部留給「新增勘查點／自訂範圍」按鈕，避免蓋住探測結果 */
   overflow-y: auto; overscroll-behavior: contain;
   transition: transform .28s ease, opacity .28s ease;
 }
@@ -276,8 +277,8 @@ section.disabled { opacity: .45; pointer-events: none; }
 .sl-scale { margin-left: 82px; display: flex; justify-content: space-between; font-size: 10px; color: var(--ink-soft); }
 
 /* ---- 現勘工具（FAB + 勘查面板 + 勘查針）---- */
+#fabRow { position: absolute; z-index: 16; left: 20px; bottom: 20px; display: flex; gap: 8px; }
 .fab {
-  position: absolute; z-index: 16; left: 20px; bottom: 20px;
   display: flex; align-items: center; gap: 6px;
   font: inherit; font-size: 13px; color: var(--ink);
   background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
@@ -326,6 +327,19 @@ section.disabled { opacity: .45; pointer-events: none; }
 }
 .survey-actions button:hover { border-color: var(--accent); color: var(--accent); }
 .pin.survey .pin-collar { fill: #1e3a8a; }
+.pin.vtx svg { transform: scale(0.6); transform-origin: 50% 100%; }
+#drawHint {
+  left: 50%; bottom: 72px; transform: translateX(-50%);
+  font-size: 12.5px; padding: 8px 16px; border-radius: 999px; white-space: nowrap;
+}
+.sv-pop { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px 10px; }
+.sv-pop > div { display: flex; flex-direction: column; }
+.sv-pop .num { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.sv-pop .lab { font-size: 11px; color: var(--ink-soft); }
+.sv-note { font-size: 10.5px; color: var(--ink-soft); margin-top: 4px; }
+.bands-row { gap: 10px; }
+.bands-row .num { font-size: 14px; }
+.stats[hidden] { display: none; }
 
 /* ---- 角色切換（營運 / 高階主管）---- */
 .nav-role { flex: 0 0 auto; gap: 0; border: 1px solid var(--line); border-radius: 999px; padding: 2px; background: rgba(255,255,255,0.5); }
@@ -336,7 +350,8 @@ section.disabled { opacity: .45; pointer-events: none; }
 /* 高階主管模式：收起營運操作面板，只留地圖著色＋儀表板 */
 body.exec-mode #controls,
 body.exec-mode #sidebarToggle,
-body.exec-mode #fabSurvey,
+body.exec-mode #fabRow,
+body.exec-mode #drawHint,
 body.exec-mode #survey,
 body.exec-mode #detail,
 body.exec-mode #navControls,

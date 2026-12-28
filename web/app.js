@@ -38,6 +38,7 @@
   let theme = 'pop';     // pop | income
   let incMetric = 'med'; // med | avg
   let selectedCode = null;
+  let selectedVill = null; // 選取中的村里 feature（完整幾何）；有值時詳情面板顯示村里
   let pinScope = null;   // {type:'town'|'county', key} 大頭針範圍
   let pinsShown = false;
   let roleMode = 'ops';          // ops | exec  角色模式（營運 / 高階主管）
@@ -292,14 +293,6 @@
       paint: { 'line-color': '#3d4148', 'line-width': 1.6 },
       filter: ['==', ['get', 'TOWNCODE'], ''],
     });
-    // 空白市場探測：符合條件的鄉鎮金色發光外框（由 feature-state ws 控制）
-    addLyr({
-      id: 'ws-outline', type: 'line', source: 'towns',
-      paint: {
-        'line-color': '#e8991f', 'line-width': 2.6, 'line-blur': 0.8,
-        'line-opacity': ['case', ['boolean', ['feature-state', 'ws'], false], 0.95, 0],
-      },
-    });
     // 現勘生活圈緩衝區（空源，落在學校點之下；實際幾何由 updateBuffer 以 setData 更新）
     addSrc('survey-buf', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
     addLyr({
@@ -452,7 +445,7 @@
     bindHover('schools-kinder', null, schoolTip('幼兒園'));
 
     map.on('click', ev => {
-      if (placeMode) return; // 放置勘查點模式下，點擊只放針、不選鄉鎮
+      if (placeMode || drawMode) return; // 放置勘查點／畫範圍模式下，點擊不選行政區
       if (roleMode === 'exec') { // 高階主管模式：點鄉鎮看現況
         const fs = map.queryRenderedFeatures(ev.point, { layers: ['towns-fill'] });
         if (fs.length) selectExecTown(fs[0].properties.TOWNCODE);
@@ -462,6 +455,11 @@
       if (map.getLayer('villages-fill')) layers.push('villages-fill');
       const fs = map.queryRenderedFeatures(ev.point, { layers });
       if (!fs.length) return deselect();
+      if (fs[0].layer.id === 'villages-fill') { // 畫面顯示村里時，點選單位是里
+        const vc = fs[0].properties.VILLCODE;
+        const vf = villFeats.find(f => f.properties.VILLCODE === vc); // 取完整幾何（查詢結果是切片過的）
+        if (vf) return selectVillage(vf);
+      }
       const code = fs[0].properties.TOWNCODE;
       const t = towns.find(f => f.properties.TOWNCODE === code);
       if (t) selectTown(t);
@@ -552,7 +550,7 @@
   }
 
   // ---- 村里層（lazy load）----
-  let villFeats = null, villLoading = false, popVill = null;
+  let villFeats = null, villPromise = null, popVill = null;
   const villMode = () =>
     map.getZoom() >= VILL_MINZOOM && villFeats && document.getElementById('layerVill').checked;
   const valueOfVill = code => {
@@ -568,9 +566,13 @@
     return ct ? n / ct : 0;
   };
 
-  async function ensureVillages() {
-    if (villFeats || villLoading) return;
-    villLoading = true;
+  // 回傳 Promise：勘查範圍的人口估算需要等村里資料載完
+  function ensureVillages() {
+    if (villFeats) return Promise.resolve();
+    if (!villPromise) villPromise = loadVillages().finally(() => { villPromise = null; });
+    return villPromise;
+  }
+  async function loadVillages() {
     document.getElementById('villLoading').hidden = false;
     try {
       const [vt, pv] = await Promise.all([
@@ -596,6 +598,18 @@
         layout: { visibility: 'none' },
         paint: { 'line-color': 'rgba(255,255,255,0.7)', 'line-width': 0.4 },
       }, 'towns-fill');
+      map.addLayer({ // 選取中的村里外框
+        id: 'villages-sel', type: 'line', source: 'villages',
+        paint: { 'line-color': '#1f2329', 'line-width': 2.4 },
+        filter: ['==', ['get', 'VILLCODE'], ''],
+      });
+      map.addLayer({ // 空白市場探測：符合條件的里金色發光外框（由 feature-state ws 控制）
+        id: 'ws-outline', type: 'line', source: 'villages',
+        paint: {
+          'line-color': '#e8991f', 'line-width': 2.4, 'line-blur': 0.8,
+          'line-opacity': ['case', ['boolean', ['feature-state', 'ws'], false], 0.95, 0],
+        },
+      });
       bindHover('villages-fill', 'villages', f => {
         const p2 = f.properties;
         const v = valueOfVill(p2.VILLCODE);
@@ -610,7 +624,6 @@
       repaintVillages();
       updateLevel();
     } finally {
-      villLoading = false;
       document.getElementById('villLoading').hidden = true;
     }
   }
@@ -898,7 +911,22 @@
     return [[x0, y0], [x1, y1]];
   }
 
+  function clearVillSel() {
+    selectedVill = null;
+    if (map.getLayer('villages-sel')) map.setFilter('villages-sel', ['==', ['get', 'VILLCODE'], '']);
+  }
+  function selectVillage(vf) {
+    selectedVill = vf;
+    selectedCode = vf.properties.TOWNCODE; // 保留所屬鄉鎮（外框、大頭針範圍沿用鄉鎮）
+    map.setFilter('villages-sel', ['==', ['get', 'VILLCODE'], vf.properties.VILLCODE]);
+    map.setFilter('towns-sel', ['==', ['get', 'TOWNCODE'], selectedCode]);
+    map.fitBounds(bboxOf([vf]), { padding: 90, maxZoom: 15, duration: 650 });
+    renderDetail(selectedCode);
+    document.getElementById('detail').hidden = false;
+    setPinScope({ type: 'town', key: normTW(vf.properties.COUNTYNAME + vf.properties.TOWNNAME) });
+  }
   function selectTown(f) {
+    clearVillSel();
     selectedCode = f.properties.TOWNCODE;
     map.setFilter('towns-sel', ['==', ['get', 'TOWNCODE'], selectedCode]);
     map.fitBounds(bboxOf([f]), { padding: 70, maxZoom: 13, duration: 650 });
@@ -907,6 +935,7 @@
     setPinScope({ type: 'town', key: normTW(f.properties.COUNTYNAME + f.properties.TOWNNAME) });
   }
   function deselect() {
+    clearVillSel();
     selectedCode = null;
     map.setFilter('towns-sel', ['==', ['get', 'TOWNCODE'], '']);
     document.getElementById('detail').hidden = true;
@@ -916,13 +945,49 @@
 
   // ---- 詳細面板 ----
   function renderDetail(code, feature) {
+    if (selectedVill) return renderVillDetail(selectedVill);
     const t = pop.towns[code];
     if (!t) return;
     const d = feature || towns.find(f => f.properties.TOWNCODE === code);
     document.getElementById('dName').textContent = d.properties.COUNTYNAME + d.properties.TOWNNAME;
-    const n = sumBand(t.ages, band.min, band.max);
+    fillStats(t.ages, t.total, income.towns[code]);
+    document.getElementById('dBands').hidden = true;
+
+    const fullName = t.name;
+    const inTown = rows => rows.filter(s => (s[4] + s[5]) === fullName.replace(/臺/g, '台') || (s[4] + s[5]) === fullName).length;
+    document.getElementById('dElem').textContent = inTown(schools.elem) + ' 所';
+    document.getElementById('dKinder').textContent = inTown(schools.kinder) + ' 所';
+
+    drawHist(t.ages);
+    const key = normTW(t.name);
+    const inArea = (lat, lng, place) => normTW(place) === key;
+    renderSchoolTab(inArea);
+    renderCompTab(inArea);
+  }
+
+  // 村里詳情：人口／所得取村里資料；學校與補教據點只記到鄉鎮，改用座標判斷是否落在里界內
+  function renderVillDetail(vf) {
+    const pr = vf.properties, code = pr.VILLCODE;
+    const v = popVill && popVill[code];
+    document.getElementById('dName').textContent = `${pr.COUNTYNAME}${pr.TOWNNAME} ${pr.VILLNAME}`;
+    fillStats(v ? v.a : null, v ? v.t : null, incomeV.villages[code]);
+    const bandsEl = document.getElementById('dBands');
+    bandsEl.hidden = false;
+    bandsEl.innerHTML = BANDS.slice(1).map(b =>
+      `<div><span class="num">${v ? fmtCount(sumBand(v.a, b.min, b.max)) : '—'}</span><span class="lab">${b.label}</span></div>`).join('');
+    drawHist(v ? v.a : []);
+    const bb = turf.bbox(vf);
+    const inArea = (lat, lng) => isFinite(lat) && isFinite(lng) &&
+      lng >= bb[0] && lng <= bb[2] && lat >= bb[1] && lat <= bb[3] && turf.booleanPointInPolygon([+lng, +lat], vf);
+    const n = renderSchoolTab(inArea);
+    document.getElementById('dElem').textContent = n.elem + ' 所';
+    document.getElementById('dKinder').textContent = n.kinder + ' 所';
+    renderCompTab(inArea);
+  }
+
+  // 人口所得頁籤的三格數字（鄉鎮與村里共用；ages/total 缺資料時傳 null）
+  function fillStats(ages, total, iv) {
     if (theme === 'income') {
-      const iv = income.towns[code];
       document.getElementById('dTotalLab').textContent = '納稅戶數';
       document.getElementById('dBandLab').textContent = '所得中位數';
       document.getElementById('dShareLab').textContent = '所得平均數';
@@ -932,22 +997,20 @@
     } else {
       document.getElementById('dTotalLab').textContent = '總人口';
       document.getElementById('dShareLab').textContent = '占比';
-      document.getElementById('dTotal').textContent = fmtCount(t.total);
-      document.getElementById('dBand').textContent = fmtCount(n);
+      const n = ages ? sumBand(ages, band.min, band.max) : null;
+      document.getElementById('dTotal').textContent = total == null ? '—' : fmtCount(total);
+      document.getElementById('dBand').textContent = n == null ? '—' : fmtCount(n);
       document.getElementById('dBandLab').textContent = bandLabel();
-      document.getElementById('dShare').textContent = t.total ? fmtShare(n / t.total) : '—';
+      document.getElementById('dShare').textContent = total ? fmtShare(n / total) : '—';
     }
+  }
 
-    const fullName = t.name;
-    const inTown = rows => rows.filter(s => (s[4] + s[5]) === fullName.replace(/臺/g, '台') || (s[4] + s[5]) === fullName).length;
-    document.getElementById('dElem').textContent = inTown(schools.elem) + ' 所';
-    document.getElementById('dKinder').textContent = inTown(schools.kinder) + ' 所';
-
+  function drawHist(ages) {
     const hist = d3.select('#hist');
     hist.selectAll('*').remove();
     const hw = 280, hh = 78, bw = hw / 101;
-    const max = d3.max(t.ages) || 1;
-    hist.selectAll('rect').data(t.ages).join('rect')
+    const max = d3.max(ages) || 1;
+    hist.selectAll('rect').data(ages).join('rect')
       .attr('class', (v, i) => 'bar' + (i >= band.min && i <= band.max ? ' in-band' : ''))
       .attr('x', (v, i) => i * bw)
       .attr('width', Math.max(1, bw - 0.6))
@@ -957,21 +1020,17 @@
       .attr('x', a => a * bw).attr('y', 89)
       .attr('font-size', 9).attr('fill', '#8a8f98')
       .text(a => a);
-
-    renderSchoolTab(code);
-    renderCompTab(code);
   }
 
   // ---- 詳情多頁籤：學校學區 / 補教競品 ----
   // 品牌：label, 資料, 縣市欄, 鄉鎮欄, 顏色（cram 欄位不同）
   const DRAWER_BRANDS = [['KUMON', kumon, 3, 4, '#7DCDF4'], ['明光義塾', meiko, 3, 4, '#cb5cf0'],
     ['MPM 數學', mpm, 3, 4, '#14b8a6'], ['台灣拓人', tact, 3, 4, '#dc2626'], ['補習班', cram, 4, 5, '#5aa23a']];
-  function renderSchoolTab(code) {
-    const t = pop.towns[code];
-    const key = normTW(t ? t.name : '');
-    const elems = schools.elem.filter(s => normTW(s[4] + s[5]) === key)
+  // inArea(緯度, 經度, 縣市+鄉鎮名) → 是否屬於目前選取的範圍（鄉鎮比名稱、村里比座標）
+  function renderSchoolTab(inArea) {
+    const elems = schools.elem.filter(s => inArea(s[1], s[2], s[4] + s[5]))
       .map(s => ({ n: s[0], cnt: +s[7] || 0 })).sort((a, b) => b.cnt - a.cnt);
-    const kinders = schools.kinder.filter(s => normTW(s[4] + s[5]) === key)
+    const kinders = schools.kinder.filter(s => inArea(s[1], s[2], s[4] + s[5]))
       .map(s => ({ n: s[0], cap: +s[7] || 0 }));
     const elemList = elems.map(e =>
       `<div class="tl-item"><span class="tl-n">${e.n}</span>` +
@@ -984,14 +1043,13 @@
     document.getElementById('tabSchool').innerHTML =
       `<div class="tl-sec">國小（${elems.length}）· 依學生數排序</div><div class="tl-list">${elemList}</div>` +
       `<div class="tl-sec">幼兒園（${kinders.length}）</div><div class="tl-list">${kinderList}</div>`;
+    return { elem: elems.length, kinder: kinders.length };
   }
-  function renderCompTab(code) {
-    const t = pop.towns[code];
-    const key = normTW(t ? t.name : '');
+  function renderCompTab(inArea) {
     let html = '', any = false;
     for (const [label, data, ci, ti, color] of DRAWER_BRANDS) {
       if (!data || !data.rows) continue;
-      const names = data.rows.filter(r => normTW((r[ci] || '') + (r[ti] || '')) === key).map(r => r[0]);
+      const names = data.rows.filter(r => inArea(r[1], r[2], (r[ci] || '') + (r[ti] || ''))).map(r => r[0]);
       if (names.length) any = true;
       html += `<div class="cb-head"><span class="dot" style="background:${color}"></span>${label} <span class="cb-n">${names.length}</span></div>` +
         (names.length ? `<div class="cb-names">${names.map(n => `<span>${n}</span>`).join('')}</div>` : '');
@@ -1087,6 +1145,7 @@
   });
   sel.addEventListener('change', () => {
     if (!sel.value) return resetView();
+    clearVillSel();
     selectedCode = null;
     map.setFilter('towns-sel', ['==', ['get', 'TOWNCODE'], '']);
     document.getElementById('detail').hidden = true;
@@ -1105,17 +1164,8 @@
   // ---- 空白市場探測 ----
   // 排除的競品只列自家四品牌（補習班 cram 遍地都是，當「無競爭」沒意義）
   const WS_NAMED = [['KUMON', kumon, 3, 4], ['明光義塾', meiko, 3, 4], ['MPM 數學', mpm, 3, 4], ['台灣拓人', tact, 3, 4]];
-  let townCentroids = null;
-  function ensureCentroids() {
-    if (townCentroids) return;
-    townCentroids = new Map();
-    for (const f of towns) {
-      let c;
-      try { c = turf.centroid(f).geometry.coordinates; }
-      catch { const b = bboxOf([f]); c = [(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2]; }
-      townCentroids.set(f.properties.TOWNCODE, c);
-    }
-  }
+  // 以「里」為單位探測：每個里用里中心點判斷半徑內有無該品牌；有選縣市時只探測該縣市
+  let villCentroids = null; // VILLCODE → [lng, lat]
   function wsBrandPoints(key) {
     const list = key === 'any' ? WS_NAMED : WS_NAMED.filter(b => b[0] === key);
     const pts = [];
@@ -1125,8 +1175,20 @@
     }
     return pts;
   }
-  function runWhiteSpace() {
-    ensureCentroids();
+  async function runWhiteSpace() {
+    const box = document.getElementById('wsResults');
+    box.innerHTML = '<div class="tl-empty">村里資料載入中…</div>';
+    try { await ensureVillages(); } catch (e) { box.innerHTML = '<div class="tl-empty">村里資料載入失敗</div>'; return; }
+    if (!villCentroids) {
+      villCentroids = new Map();
+      for (const f of villFeats) {
+        let c;
+        try { c = turf.centroid(f).geometry.coordinates; }
+        catch { const b = bboxOf([f]); c = [(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2]; }
+        villCentroids.set(f.properties.VILLCODE, c);
+      }
+    }
+    const county = normTW(document.getElementById('countySel').value);
     const minAge = +document.getElementById('wsAge').value || 0;
     const minIncRaw = (+document.getElementById('wsInc').value || 0) * 10; // 使用者填「萬」，內部值/10=萬
     const brandKey = document.getElementById('wsBrand').value;
@@ -1134,44 +1196,50 @@
     const rDeg = radiusKm / 100; // 粗略外框先濾遠點，再算真實距離
     const pts = wsBrandPoints(brandKey);
     const hits = [];
-    for (const f of towns) {
-      const code = f.properties.TOWNCODE;
-      const t = pop.towns[code];
+    for (const f of villFeats) {
+      const pr = f.properties, code = pr.VILLCODE;
+      const v = popVill[code];
       let ok = false;
-      if (t) {
-        const schoolAge = sumBand(t.ages, 3, 12);
-        const iv = income.towns[code];
+      if (v && (!county || normTW(pr.COUNTYNAME) === county)) {
+        const schoolAge = sumBand(v.a, 3, 12);
+        const iv = incomeV.villages[code];
         const incMed = iv ? iv[2] : 0;
         if (schoolAge >= minAge && (minIncRaw <= 0 || incMed >= minIncRaw)) {
-          const c = townCentroids.get(code);
+          const c = villCentroids.get(code);
           let near = false;
           for (const p of pts) {
             if (Math.abs(p[0] - c[0]) > rDeg || Math.abs(p[1] - c[1]) > rDeg) continue;
             if (turf.distance(c, p, { units: 'kilometers' }) <= radiusKm) { near = true; break; }
           }
-          if (!near) { ok = true; hits.push({ code, name: f.properties.COUNTYNAME + f.properties.TOWNNAME, schoolAge }); }
+          if (!near) { ok = true; hits.push({ code, name: `${pr.COUNTYNAME}${pr.TOWNNAME} ${pr.VILLNAME}`, schoolAge }); }
         }
       }
-      map.setFeatureState({ source: 'towns', id: code }, { ws: ok });
+      map.setFeatureState({ source: 'villages', id: code }, { ws: ok });
     }
     hits.sort((a, b) => b.schoolAge - a.schoolAge);
-    const top = hits.slice(0, 10);
-    document.getElementById('wsResults').innerHTML =
-      `<div class="ws-count">符合 ${hits.length} 區 · Top ${top.length}</div>` +
+    const top = hits.slice(0, 20);
+    box.innerHTML =
+      `<div class="ws-count">符合 ${hits.length} 個里${county ? '（' + county + '）' : ''} · Top ${top.length}・點選直接插勘查針</div>` +
       (top.map(h => `<div class="ws-item" data-code="${h.code}"><span>${h.name}</span>` +
         `<span class="ws-x">學齡 ${fmtCount(h.schoolAge)}</span></div>`).join('') ||
-       '<div class="tl-empty">無符合條件的區</div>');
+       '<div class="tl-empty">無符合條件的里</div>');
   }
   function clearWhiteSpace() {
-    if (map.getSource('towns')) for (const f of towns) map.setFeatureState({ source: 'towns', id: f.properties.TOWNCODE }, { ws: false });
+    if (villFeats && map.getSource('villages'))
+      for (const f of villFeats) map.setFeatureState({ source: 'villages', id: f.properties.VILLCODE }, { ws: false });
     const box = document.getElementById('wsResults'); if (box) box.innerHTML = '';
   }
   document.getElementById('wsRun').addEventListener('click', runWhiteSpace);
   document.getElementById('wsClear').addEventListener('click', clearWhiteSpace);
+  // 點結果：飛到該里、選取它，並在里中心插勘查針（右側直接顯示生活圈數據）
   document.getElementById('wsResults').addEventListener('click', e => {
     const it = e.target.closest('.ws-item'); if (!it) return;
-    const f = towns.find(t => t.properties.TOWNCODE === it.dataset.code);
-    if (f) selectTown(f);
+    const vf = villFeats && villFeats.find(f => f.properties.VILLCODE === it.dataset.code);
+    if (!vf) return;
+    selectVillage(vf);
+    const c = villCentroids.get(vf.properties.VILLCODE);
+    document.getElementById('surveyName').value = vf.properties.TOWNNAME + vf.properties.VILLNAME;
+    dropSurveyPin({ lng: c[0], lat: c[1] });
   });
 
   // ---- 側邊欄收合 ----
@@ -1230,6 +1298,8 @@
       if (starts.length >= 40) break;
     }
     searchHits = starts.concat(contains).slice(0, 40);
+    // 最後一項永遠是「以地址定位」；沒有名稱符合時它排第一，按 Enter 就查地址
+    if (q.length >= 2) searchHits.push({ kind: 'addr', q, tag: '地址', tagCls: 't-addr', name: `以地址定位「${q}」` });
     searchActive = -1;
     renderSearch();
   }
@@ -1248,6 +1318,7 @@
   function chooseHit(it) {
     if (!it) return;
     searchBox.hidden = true;
+    if (it.kind === 'addr') return geocodeAddress(it.q);
     searchInput.value = it.name;
     if (it.kind === 'town') {
       selectTown(it.feature);
@@ -1265,6 +1336,50 @@
       });
     }
   }
+  // ---- 地址定位：免費 OpenStreetMap Nominatim（不需金鑰）----
+  // 實測台灣地址帶門牌幾乎查不到、路段查得到，所以門牌查不到時自動退到巷／路段，並提示定位精度
+  const geoCache = new Map();
+  async function nominatim(q) {
+    if (geoCache.has(q)) return geoCache.get(q);
+    const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=tw&accept-language=zh-TW&q=' +
+      encodeURIComponent(q);
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const hit = (await r.json())[0] || null;
+    geoCache.set(q, hit);
+    return hit;
+  }
+  function addrCandidates(q) {
+    q = q.replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0)).replace(/\s+/g, '');
+    const out = [q];
+    const s = q.replace(/\d+樓.*$/, '').replace(/[\d之\-]+號.*$/, '').replace(/\d+弄.*$/, '').replace(/\d+巷.*$/, '');
+    if (s !== q && s.length >= 2) out.push(s);
+    const s2 = s.replace(/台/g, '臺'); // OSM 多用「臺」，有時「台」查不到
+    if (s2 !== s) out.push(s2);
+    return out;
+  }
+  async function geocodeAddress(q) {
+    searchBox.hidden = false;
+    searchBox.innerHTML = '<div class="search-empty">地址查詢中…</div>';
+    const tries = addrCandidates(q);
+    for (let i = 0; i < tries.length; i++) {
+      let hit;
+      try { hit = await nominatim(tries[i]); }
+      catch (e) { searchBox.innerHTML = '<div class="search-empty">地址查詢失敗（網路或查詢服務暫時無法使用）</div>'; return; }
+      if (hit) {
+        searchBox.hidden = true;
+        const ll = { lng: +hit.lon, lat: +hit.lat };
+        map.flyTo({ center: [ll.lng, ll.lat], zoom: 16, duration: 800 });
+        document.getElementById('surveyName').value = q;
+        dropSurveyPin(ll);
+        if (i > 0) flashStatus(`門牌查不到，已定位到「${tries[i]}」上的某一點，請拖動勘查針到正確位置`, 10000);
+        return;
+      }
+      if (i < tries.length - 1) await new Promise(r => setTimeout(r, 1100)); // 查詢服務規範：每秒最多 1 次
+    }
+    searchBox.innerHTML = '<div class="search-empty">找不到這個地址，試試「縣市＋區＋路名（段）」</div>';
+  }
+
   searchInput.addEventListener('input', () => runSearch(searchInput.value));
   searchInput.addEventListener('focus', () => { if (searchInput.value) runSearch(searchInput.value); });
   searchInput.addEventListener('keydown', e => {
@@ -1283,38 +1398,182 @@
   });
 
   // ---- 現勘勘查點 + 生活圈緩衝區 ----
-  let placeMode = false;
-  let surveyMarker = null, surveyLngLat = null, surveyRadius = 1000; // 半徑（公尺），預設 1km
+  // 兩種範圍：circle＝單一勘查針＋固定半徑；poly＝依序插針、針與針連線圍成的不規則範圍
+  let placeMode = false, drawMode = false;
+  let surveyShape = 'circle';
+  let surveyMarker = null, surveyLngLat = null, surveyRadius = 1000; // 半徑（公尺），預設 1km；poly 時 surveyLngLat＝範圍中心
   let bufferPoly = null, surveyData = null;
+  let polyPts = [], polyMarkers = [], drawCursor = null, vtxDragging = false;
+  const EMPTY_FC = { type: 'FeatureCollection', features: [] };
   const BRANDS = [['KUMON', kumon], ['明光義塾', meiko], ['MPM 數學', mpm], ['台灣拓人', tact], ['補習班', cram]];
 
+  const syncCursor = () => document.body.classList.toggle('place-mode', placeMode || drawMode);
   function setPlaceMode(on) {
+    if (on && drawMode) clearSurvey();
     placeMode = on;
-    document.body.classList.toggle('place-mode', on);
+    syncCursor();
     document.getElementById('fabSurvey').classList.toggle('active', on);
   }
   document.getElementById('fabSurvey').addEventListener('click', () => setPlaceMode(!placeMode));
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && placeMode) setPlaceMode(false); });
+  document.getElementById('fabPoly').addEventListener('click', () => {
+    if (!drawMode) return startDraw();
+    if (polyPts.length >= 3) finishDraw(); else clearSurvey();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && placeMode) setPlaceMode(false);
+    if (!drawMode || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+    if (e.key === 'Escape') clearSurvey();
+    else if (e.key === 'Enter') finishDraw();
+    else if (e.key === 'Backspace' && polyPts.length) { // 退一步：拔掉最後一根針
+      e.preventDefault();
+      polyMarkers.pop().remove(); polyPts.pop();
+      drawPreview(); updateDrawHint();
+    }
+  });
 
-  // 藍色勘查大頭針（HTML Marker，沿用落下動畫；註：WebGL 截圖不含 HTML Marker）
-  function surveyPinElement() {
+  // 勘查點與自訂範圍頂點都用藍色旗子；頂點（extraClass='vtx'）由 CSS 縮小
+  // （HTML Marker，沿用落下動畫；註：WebGL 截圖不含 HTML Marker）
+  function surveyPinElement(extraClass) {
     const el = document.createElement('div');
-    el.className = 'pin survey';
-    el.innerHTML = `<svg width="30" height="46" viewBox="-15 -42 30 46">
-      <ellipse class="pin-shadow" cx="1.5" cy="0.6" rx="6" ry="2"/>
+    el.className = 'pin survey' + (extraClass ? ' ' + extraClass : '');
+    // 旗桿底端在 x=0，對準 anchor:'bottom' 的位置
+    el.innerHTML = `<svg width="38" height="56" viewBox="-19 -52 38 56">
+      <ellipse class="pin-shadow" cx="2" cy="0.6" rx="7" ry="2.2"/>
       <g class="pin-body">
-        <path d="M0,0 L-1.4,-15 L1.4,-15 Z" fill="url(#pinNeedle)"/>
-        <rect class="pin-collar" x="-3.6" y="-19" width="7.2" height="4.6" rx="1.6"/>
-        <circle class="pin-head" cy="-25" r="9" fill="#2563eb"/>
-        <ellipse class="pin-gloss" cx="-2.8" cy="-28" rx="2.8" ry="1.8"/>
+        <rect x="-1.2" y="-48" width="2.4" height="48" rx="1.2" fill="#374151"/>
+        <circle cy="-48.5" r="2.4" fill="#f59e0b"/>
+        <path d="M1.2,-46 C7,-49.5 12,-42.5 18,-46 L18,-30 C12,-26.5 7,-33.5 1.2,-30 Z"
+              fill="#2563eb" stroke="rgba(255,255,255,0.7)" stroke-width="0.7"/>
       </g></svg>`;
     return el;
   }
 
   function updateBuffer() {
-    if (!surveyLngLat || !map.getSource('survey-buf')) return;
+    if (surveyShape !== 'circle' || !surveyLngLat || !map.getSource('survey-buf')) return;
     bufferPoly = turf.circle([surveyLngLat.lng, surveyLngLat.lat], surveyRadius / 1000, { steps: 72, units: 'kilometers' });
     map.getSource('survey-buf').setData(bufferPoly);
+  }
+
+  // ---- 不規則範圍：插針 → 連線 → 回到第一根針圍成多邊形 ----
+  function startDraw() {
+    clearSurvey();
+    if (placeMode) setPlaceMode(false);
+    drawMode = true; surveyShape = 'poly';
+    map.doubleClickZoom.disable(); // 連點插針時不要觸發雙擊放大
+    const fab = document.getElementById('fabPoly');
+    fab.classList.add('active'); fab.textContent = '✔ 完成範圍';
+    syncCursor(); updateDrawHint();
+  }
+  function endDrawMode() {
+    drawMode = false; drawCursor = null;
+    map.doubleClickZoom.enable();
+    const fab = document.getElementById('fabPoly');
+    fab.classList.remove('active'); fab.textContent = '✏️ 自訂範圍';
+    document.getElementById('drawHint').hidden = true;
+    syncCursor();
+  }
+  function finishDraw() {
+    if (polyPts.length < 3) return;
+    endDrawMode();
+    updatePolyShape();
+    openSurveyPanel('勘查範圍');
+    runSurveyAnalysis();
+  }
+  function updateDrawHint() {
+    const el = document.getElementById('drawHint');
+    el.hidden = !drawMode;
+    el.textContent = polyPts.length < 3
+      ? `在地圖上依序點擊插針，圍出勘查範圍（已插 ${polyPts.length} 根，至少 3 根）・Esc 取消`
+      : `已插 ${polyPts.length} 根・點第一根針或按 Enter 完成・Backspace 退一步・Esc 取消`;
+  }
+  // 畫的過程：已插的針連成折線，最後一段跟著游標
+  function drawPreview() {
+    const coords = polyPts.map(p => [p.lng, p.lat]);
+    if (drawCursor && coords.length) coords.push([drawCursor.lng, drawCursor.lat]);
+    map.getSource('survey-buf').setData(coords.length >= 2
+      ? { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } }
+      : EMPTY_FC);
+  }
+  // 圍好之後：多邊形本身就是分析範圍，中心點用來算競品距離
+  function updatePolyShape() {
+    const ring = polyPts.map(p => [p.lng, p.lat]);
+    ring.push(ring[0]);
+    bufferPoly = turf.polygon([ring]);
+    const c = turf.centroid(bufferPoly).geometry.coordinates;
+    surveyLngLat = { lng: c[0], lat: c[1] };
+    map.getSource('survey-buf').setData(bufferPoly);
+  }
+  function addVertex(lngLat) {
+    polyPts.push(lngLat);
+    const m = new maplibregl.Marker({ element: surveyPinElement('vtx'), anchor: 'bottom', draggable: true })
+      .setLngLat(lngLat).addTo(map);
+    m.getElement().addEventListener('click', e => {
+      e.stopPropagation();
+      if (!vtxDragging && drawMode && m === polyMarkers[0] && polyPts.length >= 3) finishDraw();
+    });
+    m.on('dragstart', () => { vtxDragging = true; });
+    m.on('drag', () => {
+      polyPts[polyMarkers.indexOf(m)] = m.getLngLat();
+      if (drawMode) drawPreview(); else updatePolyShape();
+    });
+    m.on('dragend', () => {
+      setTimeout(() => { vtxDragging = false; }, 0); // 拖曳結束的 click 不要被當成「點第一根針完成」
+      if (!drawMode) runSurveyAnalysis();
+    });
+    polyMarkers.push(m);
+    drawPreview(); updateDrawHint();
+  }
+  map.on('click', ev => {
+    if (!drawMode) return;
+    const tgt = ev.originalEvent && ev.originalEvent.target;
+    if (tgt && tgt.closest && tgt.closest('.pin.vtx')) return; // 點在範圍針上（例如第一根針）不再插新針
+    addVertex(ev.lngLat);
+  });
+  map.on('mousemove', ev => { if (drawMode && polyPts.length) { drawCursor = ev.lngLat; drawPreview(); } });
+
+  // 清掉目前的勘查（圓形或不規則範圍都清）
+  function clearSurvey() {
+    if (drawMode) endDrawMode();
+    document.getElementById('survey').hidden = true;
+    if (surveyMarker) { surveyMarker.remove(); surveyMarker = null; }
+    polyMarkers.forEach(m => m.remove());
+    polyMarkers = []; polyPts = [];
+    surveyLngLat = null; bufferPoly = null; surveyData = null;
+    if (map.getSource('survey-buf')) map.getSource('survey-buf').setData(EMPTY_FC);
+  }
+
+  // ---- 區內人口估算 ----
+  // 與範圍重疊的每個里，依「重疊面積 ÷ 里面積」比例分配該里人口（假設人口在里內平均分布）
+  let villBoxes = null;
+  async function estimatePop(poly) {
+    await ensureVillages();
+    if (!villBoxes) villBoxes = villFeats.map(f => ({ f, bb: turf.bbox(f), area: 0 }));
+    const pb = turf.bbox(poly);
+    const sums = [0, 0, 0, 0, 0]; // 總人口 + 四個年齡段（BANDS[1..4]）
+    let medW = 0, hhW = 0; // 所得中位數：各里中位數以「納稅戶數 × 重疊比例」加權平均（近似值，無法從各里中位數算出真正的合併中位數）
+    for (const vb of villBoxes) {
+      const { f, bb } = vb;
+      if (bb[2] < pb[0] || bb[0] > pb[2] || bb[3] < pb[1] || bb[1] > pb[3]) continue;
+      const v = popVill[f.properties.VILLCODE];
+      if (!v) continue;
+      let ratio;
+      try {
+        const inter = turf.intersect(turf.featureCollection([poly, f]));
+        if (!inter) continue;
+        if (!vb.area) vb.area = turf.area(f);
+        ratio = Math.min(1, turf.area(inter) / vb.area);
+      } catch (e) { // 幾何有瑕疵（如範圍線自我交叉）時退而求其次：里的中心點在範圍內就整里計入
+        ratio = turf.booleanPointInPolygon(turf.centroid(f), poly) ? 1 : 0;
+      }
+      if (!ratio) continue;
+      sums[0] += v.t * ratio;
+      BANDS.slice(1).forEach((b, i) => { sums[i + 1] += sumBand(v.a, b.min, b.max) * ratio; });
+      const iv = incomeV.villages[f.properties.VILLCODE]; // [納稅戶數, 平均數, 中位數]（千元）
+      if (iv && iv[0] && iv[2] != null) { medW += iv[2] * iv[0] * ratio; hhW += iv[0] * ratio; }
+    }
+    const out = sums.map(Math.round);
+    out.push(hhW ? medW / hhW : null); // [5]＝所得中位數（千元），無資料為 null
+    return out;
   }
 
   function runSurveyAnalysis() {
@@ -1346,33 +1605,66 @@
       }
       brandStats.push({ label, count, nearest: isFinite(nearest) ? nearest : null });
     }
-    surveyData = { elemHits, elemStudents, kinderCount, brandStats };
+    const areaKm2 = turf.area(bufferPoly) / 1e6;
+    surveyData = { elemHits, elemStudents, kinderCount, brandStats, areaKm2, popEst: null };
     renderSurvey();
+    // 人口估算要等村里資料（第一次約數 MB），算完再補上；範圍已變動就丟棄舊結果
+    const poly = bufferPoly;
+    estimatePop(poly).then(est => {
+      if (bufferPoly === poly && surveyData) { surveyData.popEst = est; renderSurvey(); }
+    }).catch(e => {
+      console.error('estimatePop failed', e);
+      if (bufferPoly === poly && surveyData) { surveyData.popEst = 'err'; renderSurvey(); }
+    });
   }
 
   function renderSurvey() {
     const d = surveyData; if (!d) return;
+    const isPoly = surveyShape === 'poly';
+    const zone = isPoly ? '區內' : '圈內';
     const list = d.elemHits.slice(0, 15).map(h =>
       `<div class="sv-item"><span class="sv-n">${h.name}</span>` +
       `<span class="sv-x">${h.cnt ? h.cnt + '生' : '—'} ・ ${h.dist}m</span></div>`).join('')
-      || '<div class="sv-empty">生活圈內無國小</div>';
+      || `<div class="sv-empty">${isPoly ? '範圍內' : '生活圈內'}無國小</div>`;
     const brands = d.brandStats.map(b =>
       `<div class="sv-brand"><span>${b.label}</span>` +
-      `<span>${b.nearest == null ? '—' : b.nearest + 'm'} ・ 圈內 ${b.count}</span></div>`).join('');
+      `<span>${b.nearest == null ? '—' : b.nearest + 'm'} ・ ${zone} ${b.count}</span></div>`).join('');
+    const pe = d.popEst;
+    const popHtml = pe === null ? '<div class="sv-empty">人口估算中…</div>'
+      : pe === 'err' ? '<div class="sv-empty">人口估算失敗（村里資料載入不到）</div>'
+      : `<div class="sv-pop">` +
+        [['總人口', pe[0]], ...BANDS.slice(1).map((b, i) => [b.label, pe[i + 1]])].map(([l, n]) =>
+          `<div><span class="num">${fmtCount(n)}</span><span class="lab">${l}</span></div>`).join('') +
+        `<div><span class="num">${pe[5] == null ? '—' : fmtIncome(pe[5])}</span><span class="lab">所得中位數</span></div>` +
+        `</div><p class="sv-note">依各里與範圍重疊的面積比例估算，假設人口在里內平均分布；所得中位數為各里中位數依納稅戶數加權（${income.year || '111'} 年度）</p>`;
     document.getElementById('surveyBody').innerHTML =
       `<div class="sv-metrics">` +
-        `<div><span class="num">${d.elemHits.length}</span><span class="lab">圈內國小</span></div>` +
+        `<div><span class="num">${d.elemHits.length}</span><span class="lab">${zone}國小</span></div>` +
         `<div><span class="num">${d.elemStudents.toLocaleString()}</span><span class="lab">學生總數</span></div>` +
         `<div><span class="num">${d.kinderCount}</span><span class="lab">幼兒園</span></div>` +
       `</div>` +
-      `<div class="sv-sec">生活圈國小（近→遠）</div>` +
+      `<div class="sv-sec">估算${zone}人口（範圍 ${d.areaKm2.toFixed(2)} km²）</div>` + popHtml +
+      `<div class="sv-sec">${isPoly ? '範圍內國小（距中心 近→遠）' : '生活圈國小（近→遠）'}</div>` +
       `<div class="sv-list">${list}</div>` +
-      `<div class="sv-sec">競品（最近距離・圈內數量）</div>` +
+      `<div class="sv-sec">${isPoly ? '競品（距範圍中心最近距離・區內數量）' : '競品（最近距離・圈內數量）'}</div>` +
       `<div class="sv-brands">${brands}</div>`;
   }
 
   function pad2(n) { return String(n).padStart(2, '0'); }
+  function openSurveyPanel(prefix) {
+    const nameEl = document.getElementById('surveyName');
+    if (!nameEl.value.trim()) {
+      const t = new Date();
+      nameEl.value = `${prefix}-${pad2(t.getHours())}${pad2(t.getMinutes())}`;
+    }
+    document.getElementById('surveyRadius').hidden = surveyShape !== 'circle'; // 不規則範圍沒有半徑
+    document.getElementById('detail').hidden = true; // 避免與鄉鎮詳情面板重疊
+    document.getElementById('survey').hidden = false;
+    document.getElementById('surveyStatus').hidden = true;
+  }
   function dropSurveyPin(lngLat) {
+    if (drawMode || polyMarkers.length) clearSurvey(); // 改放圓形勘查點時，清掉不規則範圍
+    surveyShape = 'circle';
     surveyLngLat = lngLat;
     if (surveyMarker) surveyMarker.remove();
     surveyMarker = new maplibregl.Marker({ element: surveyPinElement(), anchor: 'bottom', draggable: true })
@@ -1381,17 +1673,10 @@
     surveyMarker.on('dragend', () => { surveyLngLat = surveyMarker.getLngLat(); updateBuffer(); runSurveyAnalysis(); });
     updateBuffer();
     runSurveyAnalysis();
-    const nameEl = document.getElementById('surveyName');
-    if (!nameEl.value.trim()) {
-      const t = new Date();
-      nameEl.value = `勘查點-${pad2(t.getHours())}${pad2(t.getMinutes())}`;
-    }
-    document.getElementById('detail').hidden = true; // 避免與鄉鎮詳情面板重疊
-    document.getElementById('survey').hidden = false;
-    document.getElementById('surveyStatus').hidden = true;
+    openSurveyPanel('勘查點');
   }
   map.on('click', ev => { if (placeMode) { dropSurveyPin(ev.lngLat); setPlaceMode(false); } });
-  map.on('contextmenu', ev => { dropSurveyPin(ev.lngLat); });
+  map.on('contextmenu', ev => { if (!drawMode) dropSurveyPin(ev.lngLat); });
 
   document.getElementById('surveyRadius').querySelectorAll('button').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -1403,46 +1688,53 @@
     });
   });
 
-  document.getElementById('surveyClose').addEventListener('click', () => {
-    document.getElementById('survey').hidden = true;
-    if (surveyMarker) { surveyMarker.remove(); surveyMarker = null; }
-    surveyLngLat = null; bufferPoly = null; surveyData = null;
-    if (map.getSource('survey-buf')) map.getSource('survey-buf').setData({ type: 'FeatureCollection', features: [] });
-  });
+  document.getElementById('surveyClose').addEventListener('click', clearSurvey);
 
-  // ---- 匯出：Excel（單一勘查點）----
+  // ---- 匯出：Excel（單一勘查點／範圍）----
   function safeFile(s) { return (s || '勘查點').replace(/[\\/:*?"<>|]/g, '_').trim() || '勘查點'; }
   document.getElementById('surveyExcel').addEventListener('click', () => {
     if (!surveyData || !surveyLngLat) return;
-    const name = document.getElementById('surveyName').value.trim() || '勘查點';
+    const isPoly = surveyShape === 'poly';
+    const zone = isPoly ? '區內' : '圈內';
+    const name = document.getElementById('surveyName').value.trim() || (isPoly ? '勘查範圍' : '勘查點');
     const d = surveyData;
     const rad = surveyRadius >= 1000 ? (surveyRadius / 1000) + ' km' : surveyRadius + ' m';
+    const pe = Array.isArray(d.popEst) ? d.popEst : null;
     const rows = [
-      ['勘查點', name],
-      ['緯度', surveyLngLat.lat.toFixed(6)], ['經度', surveyLngLat.lng.toFixed(6)],
-      ['生活圈半徑', rad], [],
-      ['圈內國小數', d.elemHits.length],
-      ['圈內國小學生總數', d.elemStudents],
-      ['圈內幼兒園數', d.kinderCount], [],
-      ['競品品牌', '最近距離(m)', '圈內數量'],
+      [isPoly ? '勘查範圍' : '勘查點', name],
+      [isPoly ? '中心緯度' : '緯度', surveyLngLat.lat.toFixed(6)], [isPoly ? '中心經度' : '經度', surveyLngLat.lng.toFixed(6)],
+      isPoly ? ['範圍頂點數', polyPts.length] : ['生活圈半徑', rad],
+      ['範圍面積(km²)', +d.areaKm2.toFixed(3)], [],
+      [`${zone}國小數`, d.elemHits.length],
+      [`${zone}國小學生總數`, d.elemStudents],
+      [`${zone}幼兒園數`, d.kinderCount], [],
+      ...(pe ? [[`估算${zone}人口（依里面積比例）`], ['總人口', pe[0]],
+        ...BANDS.slice(1).map((b, i) => [b.label, pe[i + 1]]),
+        ['所得中位數(萬元，各里依納稅戶數加權)', pe[5] == null ? '—' : +(pe[5] / 10).toFixed(1)], []] : []),
+      ['競品品牌', '最近距離(m)', `${zone}數量`],
       ...d.brandStats.map(b => [b.label, b.nearest == null ? '—' : b.nearest, b.count]), [],
-      ['圈內國小', '學生數', '距離(m)'],
+      [`${zone}國小`, '學生數', '距離(m)'],
       ...d.elemHits.map(h => [h.name, h.cnt, h.dist]),
     ];
     const ws = XLSX.utils.aoa_to_sheet(rows);
     ws['!cols'] = [{ wch: 22 }, { wch: 12 }, { wch: 10 }];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, '勘查摘要');
+    if (isPoly) {
+      const vs = XLSX.utils.aoa_to_sheet([['順序', '緯度', '經度'],
+        ...polyPts.map((p, i) => [i + 1, p.lat.toFixed(6), p.lng.toFixed(6)])]);
+      XLSX.utils.book_append_sheet(wb, vs, '範圍頂點');
+    }
     XLSX.writeFile(wb, safeFile(name) + '.xlsx');
   });
 
   // ---- 匯出：地圖截圖（PNG）----
   // NLSC 圖磚為 CORS-clean，canvas 未被污染，toDataURL 可用（已驗證）。
   // 已於建構時設 preserveDrawingBuffer:true。註：HTML Marker（勘查針）不會出現在 WebGL 截圖中，緩衝圈與熱區會。
-  function flashStatus(msg) {
+  function flashStatus(msg, ms = 3500) {
     const el = document.getElementById('surveyStatus');
     el.textContent = msg; el.hidden = false;
-    setTimeout(() => { el.hidden = true; }, 3500);
+    setTimeout(() => { el.hidden = true; }, ms);
   }
   document.getElementById('surveyShot').addEventListener('click', () => {
     map.triggerRepaint();
@@ -1707,10 +1999,7 @@
     document.getElementById('detail').hidden = true;
     document.getElementById('survey').hidden = true;
     if (placeMode) setPlaceMode(false);
-    if (surveyMarker) { // 清掉未關閉的勘查點，主管視角只看全台著色
-      surveyMarker.remove(); surveyMarker = null; surveyLngLat = null; bufferPoly = null; surveyData = null;
-      if (map.getSource('survey-buf')) map.getSource('survey-buf').setData({ type: 'FeatureCollection', features: [] });
-    }
+    clearSurvey(); // 清掉未關閉的勘查點／範圍，主管視角只看全台著色
     clearPins();
     clearWhiteSpace();
     hidePointLayers();
